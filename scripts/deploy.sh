@@ -207,7 +207,7 @@ install_packages() {
   local optional=(mosquitto)   # 仅集成测试/本地联调需要
 
   if ! command -v colcon >/dev/null; then
-    required+=(ros-humble-colcon-common-extensions)
+    required+=(python3-colcon-common-extensions)
   fi
 
   log "安装系统依赖: ${required[*]}"
