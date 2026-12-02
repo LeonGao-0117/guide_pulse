@@ -40,7 +40,7 @@ set -euo pipefail
 
 LOG_PATH="${LOG_PATH:-/robot/persist/log/guide_pulse}"
 LOG_KEEP_DAYS="${LOG_KEEP_DAYS:-14}"
-WORKSPACE="${GUIDE_PULSE_WS:-/opt/guide_pulse}"
+WORKSPACE="${GUIDE_PULSE_WS:-/opt/liwei/guide_pulse}"
 ROBOT_SERIAL_NUMBER="${ROBOT_SERIAL_NUMBER:-}"
 if [[ -n "${ROBOT_SERIAL_NUMBER}" && ! "${ROBOT_SERIAL_NUMBER}" =~ ^[A-Za-z0-9][A-Za-z0-9._:-]{5,63}$ ]]; then
   echo "ROBOT_SERIAL_NUMBER 格式非法（需 6..64 位，首字符字母数字，其后仅限 [A-Za-z0-9._:-]）: ${ROBOT_SERIAL_NUMBER}" >&2
