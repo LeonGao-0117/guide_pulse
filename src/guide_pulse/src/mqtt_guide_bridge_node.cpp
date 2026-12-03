@@ -426,6 +426,10 @@ void MqttGuideBridgeNode::declare_and_load_params()
     "agent_monitor.send_off_phrases", std::vector<std::string>{});
   // 按 trace_id 回查 TTS 话术原文（运控板日志，复用 display_remote_* SSH 配置）
   declare_parameter<bool>("agent_monitor.fetch_tts_text", true);
+  // 字幕流话术直读话题（2026-12-03 现场验证：新固件应答话术含完整文本；
+  // 置空串禁用直读，回退纯日志回查）
+  declare_parameter<std::string>(
+    "agent_monitor.show_text_topic", "/aima/agent_show_text");
 
   // ---- 迎宾变形（scene=welcome 时确保人形形态，直调厂家运控）----
   // 参数由 McTransform 模块消费（构造见 start()），此处仅声明默认值

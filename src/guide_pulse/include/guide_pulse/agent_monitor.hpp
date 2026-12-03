@@ -11,7 +11,9 @@
 //   /aima/agent/interaction_state  AgentConversationState  对话状态机
 //   /interaction/tts_status        TtsStatus               TTS 播报事件
 //   /aima/agent/asr_result         AsrResult               ASR 识别结果
-//（ASR 仅作观测）
+//   /aima/agent_show_text          AgentShowText           字幕流（话术文本）
+//（ASR 仅作观测；字幕流 2026-12-03 新固件起携带完整话术，直读匹配，
+//  日志回查兜底）
 // 并转为业务回调（构造后注入，在内部工作线程串行执行，不阻塞收包）：
 //   on_wakeup          唤醒触发（IDLE -> LISTENING）
 //   on_user_voice      用户说话中（sub_state=VOICE_ACTIVE）
@@ -57,6 +59,7 @@
 #include <rclcpp/rclcpp.hpp>
 
 #include <aimdk_msgs/msg/agent_conversation_state.hpp>
+#include <aimdk_msgs/msg/agent_show_text.hpp>
 #include <aimdk_msgs/msg/asr_result.hpp>
 #include <aimdk_msgs/msg/tts_status.hpp>
 
@@ -72,6 +75,14 @@ std::string normalize_phrase_text(const std::string & text);
 // 语料匹配：归一化后的识别文本包含归一化后的语料即命中（用户在语料
 // 前后夹语气词属正常；识别文本是语料子串不算命中，防短词误触发）
 bool phrase_matches(const std::string & asr_text, const std::string & phrase);
+
+// DDS trace 形态归一：剥掉原厂 tts 事件 item_id 的 "item_0_" 前缀（幂等，
+// 无前缀原样返回）。同一轮 TTS 的 trace 在不同来源形态不同：TtsStatus/
+// interaction_state 携带 "item_0_event_xxx"，字幕流 AgentShowText 的
+// session_id 携带 "event_xxx"。延迟语料挂起（match_phrases）与 TTS 终态
+// 落地（on_tts_finished）分属两来源，比对前须归一——否则终态对不上
+// 挂起，navigate 等延迟语料要等 15s 超时兜底才触发
+std::string strip_item0_prefix(const std::string & trace_id);
 
 // TTS 话术回查（fetch_tts_text）多源候选的匹配决策结果
 enum class FetchVerdict
@@ -122,6 +133,10 @@ public:
   struct Config
   {
     std::string asr_topic{"/aima/agent/asr_result"};  // ASR 识别结果话题
+    // 字幕流话题（2026-12-03 现场验证：新固件 agent 应答话术经此话题
+    // 携带完整文本 DDS 直达，TTS 开播前后即达，优先于日志回查；旧固件
+    // 零发布，fetch 日志回查兜底仍工作。空串 = 禁用直读）
+    std::string show_text_topic{"/aima/agent_show_text"};
     int cooldown_seconds{10};          // 同一动作触发冷却秒数（防一轮对话重复触发）
     std::vector<PhraseRule> rules;     // 语料规则表（空 = 语料检测关闭）
     // 按 trace_id 回查 TTS 话术原文：TtsStatus.text 恒为空（原厂发布前
@@ -166,6 +181,13 @@ private:
   void on_conv_msg(const aimdk_msgs::msg::AgentConversationState::SharedPtr msg);
   void on_tts_msg(const aimdk_msgs::msg::TtsStatus::SharedPtr msg);
   void on_asr_msg(const aimdk_msgs::msg::AsrResult::SharedPtr msg);
+  void on_show_text_msg(const aimdk_msgs::msg::AgentShowText::SharedPtr msg);
+  // 字幕流话术直读匹配（工作线程串行）：任一 msg_type 的 text 直接喂
+  // 语料（归一化子串匹配 + 冷却天然幂等，START/CONTENT 重复携带全文
+  // 无害）。命中即把该 session 两种 trace 形态标记进 fetched_traces_，
+  // 抑制 SPEAKING/TtsStatus 触发的日志回查重复跑；未命中不打日志
+  //（观测行由日志回查路径输出，避免双打）
+  void handle_show_text(const std::string & text, const std::string & session_id);
   // 按 trace_id 回查运控板日志取 TTS 话术原文（工作线程执行，串行免锁）。
   // 日志源（2026-12-03 固件升级迁至统一日志
   // /robot/persist/log/logging/<boot_id>/*_main.log.zst，zstd 压缩，无此
@@ -225,6 +247,7 @@ private:
   rclcpp::Subscription<aimdk_msgs::msg::AgentConversationState>::SharedPtr sub_conv_;
   rclcpp::Subscription<aimdk_msgs::msg::TtsStatus>::SharedPtr sub_tts_;
   rclcpp::Subscription<aimdk_msgs::msg::AsrResult>::SharedPtr sub_asr_;
+  rclcpp::Subscription<aimdk_msgs::msg::AgentShowText>::SharedPtr sub_show_text_;
 
   std::thread worker_;
   std::mutex queue_mutex_;

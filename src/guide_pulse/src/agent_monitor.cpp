@@ -14,6 +14,7 @@ namespace guide_pulse
 using aimdk_msgs::msg::AgentConversationMainState;
 using aimdk_msgs::msg::AgentConversationState;
 using aimdk_msgs::msg::AgentConversationSubState;
+using aimdk_msgs::msg::AgentShowText;
 using aimdk_msgs::msg::AsrResult;
 using aimdk_msgs::msg::TtsStatus;
 using aimdk_msgs::msg::TtsStatusType;
@@ -117,6 +118,15 @@ bool phrase_matches(const std::string & asr_text, const std::string & phrase)
   return normalized_asr.find(normalized_phrase) != std::string::npos;
 }
 
+std::string strip_item0_prefix(const std::string & trace_id)
+{
+  constexpr char kPrefix[] = "item_0_";
+  if (trace_id.rfind(kPrefix, 0) == 0) {
+    return trace_id.substr(sizeof(kPrefix) - 1);
+  }
+  return trace_id;
+}
+
 FetchVerdict consume_fetched_texts(
   const std::vector<std::string> & candidates,
   const std::function<bool(const std::string &)> & matcher,
@@ -161,6 +171,16 @@ AgentMonitor::AgentMonitor(rclcpp::Node::SharedPtr node, const Config & config)
   sub_asr_ = node_->create_subscription<AsrResult>(
     config_.asr_topic, qos,
     [this](AsrResult::SharedPtr msg) { on_asr_msg(msg); });
+  // 字幕流订阅（2026-12-03 现场验证：新固件 agent 应答话术含完整文本，
+  // TTS 开播前后即达，DDS 直读匹配；旧固件零发布，日志回查兜底仍工作）
+  if (!config_.show_text_topic.empty()) {
+    sub_show_text_ = node_->create_subscription<AgentShowText>(
+      config_.show_text_topic, qos,
+      [this](AgentShowText::SharedPtr msg) { on_show_text_msg(msg); });
+    RCLCPP_INFO(
+      node_->get_logger(), "字幕流话术直读开启: %s（未发布时回查日志兜底）",
+      config_.show_text_topic.c_str());
+  }
   // 回调工作线程：慢逻辑不阻塞 DDS 收包。空转唤醒周期顺带做延迟
   // 语料的超时兜底检查（锁外执行，fire_deferred 不碰队列锁）
   worker_ = std::thread([this] {
@@ -289,6 +309,30 @@ void AgentMonitor::on_asr_msg(const AsrResult::SharedPtr msg)
   emit([utter_cb, text] { if (utter_cb) utter_cb(text); });
 }
 
+void AgentMonitor::on_show_text_msg(const AgentShowText::SharedPtr msg)
+{
+  if (msg->text.empty()) {
+    return;  // 无文本消息（如部分 END）无匹配面
+  }
+  std::string text = msg->text;
+  std::string session_id = msg->session_id;
+  emit([this, text, session_id] { handle_show_text(text, session_id); });
+}
+
+// ---------------------------------------------------------------------------
+// 字幕流话术直读（工作线程串行执行，成员免锁）
+// ---------------------------------------------------------------------------
+void AgentMonitor::handle_show_text(const std::string & text, const std::string & session_id)
+{
+  if (match_phrases(text, session_id)) {
+    // 命中消化：该 session 两种 trace 形态一并标记已查，抑制后续
+    // SPEAKING/TtsStatus 触发的日志回查（重复跑浪费一次 SSH 且观测行
+    // 双打；冷却本就防重复触发，此处纯为省回查与降噪）
+    fetched_traces_.insert(session_id);
+    fetched_traces_.insert("item_0_" + session_id);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // agent TTS 话术的语料匹配（工作线程串行执行，成员免锁）
 // ---------------------------------------------------------------------------
@@ -305,6 +349,11 @@ void AgentMonitor::set_navigate_rules(std::vector<PhraseRule> rules)
 bool AgentMonitor::match_phrases(const std::string & text, const std::string & trace_id)
 {
   const auto now = std::chrono::steady_clock::now();
+  // trace 归一（幂等）：字幕流直读传入 session_id（event_xxx 形态），
+  // 日志回查传入 TtsStatus/interaction_state 原文（item_0_event_xxx
+  // 形态）——挂起与终态（on_tts_finished）比对须同形态，否则终态对
+  // 不上挂起，延迟语料要等 15s 超时兜底才触发（见 strip_item0_prefix）
+  const std::string trace = strip_item0_prefix(trace_id);
   // 单组规则表的匹配尝试：命中即按规则收尾（冷却/延迟/触发），返回
   // true = 该话术已被消化（调用方据此跳过 on_tts_text 打印）
   const auto try_rules = [&](const std::vector<PhraseRule> & rules) {
@@ -343,11 +392,11 @@ bool AgentMonitor::match_phrases(const std::string & text, const std::string & t
         // ~20 字 ≈ 5s 播完，宽裕；到期由 check_deferred_deadline 强制触发）
         if ((rule.action == "navigate" || rule.action == "relocate" ||
             rule.action == "welcome_prep" || rule.action == "send_off") &&
-          !trace_id.empty() &&
-          finished_traces_.count(trace_id) == 0)
+          !trace.empty() &&
+          finished_traces_.count(trace) == 0)
         {
           deferred_ = DeferredPhrase{
-            rule.action, rule.point, text, trace_id,
+            rule.action, rule.point, text, trace,
             now + std::chrono::seconds(15)};
           return true;
         }
@@ -389,13 +438,16 @@ void AgentMonitor::fire_deferred(const char * why)
 
 void AgentMonitor::on_tts_finished(const std::string & trace_id)
 {
+  // 归一后比对/入集：挂起侧（match_phrases）存的是 strip 后形态，TTS
+  // 终态原文带 item_0_ 前缀（字幕流直读的挂起两侧形态本就不同）
+  const std::string trace = strip_item0_prefix(trace_id);
   // 有界：超限整体清空防长期运行无限增长；丢的只是「挂起前已结束」
   // 的乱序判定，兜底由挂起超时承担
   if (finished_traces_.size() >= 128) {
     finished_traces_.clear();
   }
-  finished_traces_.insert(trace_id);
-  if (deferred_ && deferred_->trace_id == trace_id) {
+  finished_traces_.insert(trace);
+  if (deferred_ && deferred_->trace_id == trace) {
     fire_deferred("播报结束");
   }
 }
@@ -594,11 +646,7 @@ void AgentMonitor::fetch_tts_text(const std::string & trace_id)
   // 路径5检索用的 event_id：trace 为 item_0_event_xxx 形态时剥前缀
   //（白名单字符集剥前缀后仍安全；非该前缀的 trace 原样参与匹配；
   // =6= 的 handle_nlg_result 行 event_id 同为剥前缀形态，共用）
-  std::string event_id = trace_id;
-  constexpr char kItemPrefix[] = "item_0_";
-  if (event_id.rfind(kItemPrefix, 0) == 0) {
-    event_id.erase(0, sizeof(kItemPrefix) - 1);
-  }
+  std::string event_id = strip_item0_prefix(trace_id);
   const std::string remote =
     "D=$(ls -dt /robot/persist/log/logging/[0-9]* 2>/dev/null | head -1); "
     "F=\"\"; "

@@ -175,3 +175,28 @@ agent 自身产生的话术（唤醒回复、交互应答）TtsStatus.text 携�
 <event_id>` 滤入临时文件（实测 <200ms）后跑四条路径；无 logging 目录（旧固件）
 自动回退旧 `agent.log*`。
 
+## 八、2026-12-03 字幕流直读：`/aima/agent_show_text` 新固件已激活（方案一复活）
+
+2026-10-15 调研时该话题零发布（§3 结论"不可用"），**新固件已反转**：探针实测
+每轮应答都发布 `AgentShowText`，`text` 字段携带**完整话术**（含固定语句、唤醒
+应答「哎，我在！」；msg_type=1 START 与 3 CONTENT 均带全文，重复携带无妨），
+`session_id` = 轮次 event_id（= TTS trace 剥 `item_0_` 前缀形态）。
+
+新固件话术流动路径：`agent --DDS(/aima/agent_show_text)--> task_engine
+（agent_text_plugin）--HTTP /PlayTextStream--> display_ui`（统一日志可见
+task_engine 侧 `创建AgentShowTxt task` 行）。guide_pulse 自产 PlayTts **不**
+产生该话题（无自产回环风险）。
+
+**guide_pulse 适配**（分层：直读为主、日志回查兜底，新旧固件通吃）：
+
+- `AgentMonitor` 新增 `/aima/agent_show_text` 订阅（`AgentShowText`，需把该
+  .msg 补进 src/aimdk_msgs——已从板端 scene_engine 拷入，另带
+  TaskOperation/BusinessAgentControlState 备查）；
+- 任一非空 text 直接喂 `match_phrases`（归一化子串匹配 + 冷却天然幂等）；
+  命中即把该 session 两种 trace 形态标记 `fetched_traces_`，抑制日志回查
+  重复跑；未命中或旧固件零发布 → 原日志回查路径兜底不变；
+- 新增 `strip_item0_prefix()`（幂等）：字幕流 session_id 与 TTS 终态 trace
+  归一到同形态，延迟挂起（match_phrases）与终态落地（on_tts_finished）即时
+  配对，不再等 15s 超时兜底；
+- 参数 `agent_monitor.show_text_topic` 置空串禁用直读（回退纯方案二）。
+

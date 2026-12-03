@@ -14,7 +14,21 @@ namespace
 using guide_pulse::normalize_phrase_text;
 using guide_pulse::phrase_matches;
 using guide_pulse::consume_fetched_texts;
+using guide_pulse::strip_item0_prefix;
 using guide_pulse::FetchVerdict;
+
+// trace 形态归一：剥 item_0_ 前缀（幂等）；字幕流 session_id（无前缀）
+// 与 TtsStatus/interaction_state trace（带前缀）须归一到同形态才能
+// 在挂起/终态间比对（2026-12-03 字幕流直读需求）
+TEST(StripItem0Prefix, StripsAndIsIdempotent)
+{
+  EXPECT_EQ(strip_item0_prefix("item_0_event_abc123"), "event_abc123");
+  EXPECT_EQ(strip_item0_prefix(strip_item0_prefix("item_0_event_abc123")),
+            "event_abc123");
+  EXPECT_EQ(strip_item0_prefix("event_abc123_xyz"), "event_abc123_xyz");
+  EXPECT_EQ(strip_item0_prefix(""), "");
+  EXPECT_EQ(strip_item0_prefix("item_0_"), "");
+}
 
 // 归一化：中文标点/空白剔除，文字保留
 TEST(NormalizePhraseText, RemovesCjkPunctuationAndSpaces)

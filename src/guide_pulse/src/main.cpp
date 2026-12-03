@@ -107,6 +107,8 @@ int main(int argc, char ** argv)
   guide_pulse::AgentMonitor::Config monitor_cfg;
   monitor_cfg.asr_topic =
     node->get_parameter("agent_monitor.asr_topic").as_string();
+  monitor_cfg.show_text_topic =
+    node->get_parameter("agent_monitor.show_text_topic").as_string();
   monitor_cfg.cooldown_seconds = static_cast<int>(
     node->get_parameter("agent_monitor.cooldown_seconds").as_int());
   const auto welcome_phrases =
