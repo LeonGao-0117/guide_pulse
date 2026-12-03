@@ -44,6 +44,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -176,6 +177,27 @@ public:
   void set_navigate_rules(std::vector<PhraseRule> rules);
 
 private:
+  // 回查线程与 worker 的结果交换槽（一次 SSH 的四条提取路径产出）。
+  // FetchLines 定义在类内供 consume_tts_text_fetch 签名使用；回查线程
+  // 只触碰值捕获状态与本槽（shared_ptr 保活），零 this 依赖
+  struct FetchLines
+  {
+    std::string local_line;   // =1= 请求行输出：形如 " text=话术 domain=xxx"
+    std::string stream_line;  // =3= 状态流输出：形如 "text=\"话术\" domain=\"xxx\""
+    std::string nlg_line;     // =2= nlg 分段话术拼接（可能不全，折行分段取不到）
+    std::string nlg2_line;    // =4= handle_nlg_result 话术拼接（=2= 折行互补源）
+  };
+  struct FetchResult
+  {
+    std::string trace_id;
+    FetchLines lines;
+  };
+  struct FetchShared
+  {
+    std::mutex mutex;
+    std::deque<FetchResult> results;  // 上限 16，满丢新（防长期断连积压）
+  };
+
   // 回调投递到工作线程（队列上限 64，防积压）
   void emit(std::function<void()> task);
   void on_conv_msg(const aimdk_msgs::msg::AgentConversationState::SharedPtr msg);
@@ -188,15 +210,29 @@ private:
   // 抑制 SPEAKING/TtsStatus 触发的日志回查重复跑；未命中不打日志
   //（观测行由日志回查路径输出，避免双打）
   void handle_show_text(const std::string & text, const std::string & session_id);
-  // 按 trace_id 回查运控板日志取 TTS 话术原文（工作线程执行，串行免锁）。
-  // 日志源（2026-12-03 固件升级迁至统一日志
-  // /robot/persist/log/logging/<boot_id>/*_main.log.zst，zstd 压缩，无此
-  // 目录时自动回退旧 agent.log*）：四条提取路径（received request 请求行 /
-  // nlg result 分段拼接 / dispatching status 状态流 / handle_nlg_result
-  // 拼接）解析为候选后统一决策（consume_fetched_texts）：任一候选命中语料
-  // 即消化；全未命中打最长候选观测行并允许终态重查（候选可能残缺——分波/
-  // 折行场景，2026-10-27 现场需求）。查到后触发 on_tts_text 并做语料匹配
-  void fetch_tts_text(const std::string & trace_id);
+  // TTS 话术回查，异步两段式（dinner D-029 同款：SSH 移出 worker——
+  // 其 2026-11-17 真机实录一次全量扫描阻塞 worker ~3.5s、唤醒即停随之
+  // 晚 3.5s；教训为 SSH 阻塞绝不入工作线程）：
+  //   queue_tts_text_fetch（工作线程）：trace 去重 + 白名单守卫 + 派发
+  //     detached 回查线程（值捕获零 this，析构置 fetch_alive_ 后线程
+  //     自行退出，共享槽经 shared_ptr 保活无 UAF）；
+  //   回查线程：两次尝试（600ms 间隔）跑 SSH 命令——按文件截 32MB 尾窗
+  //     成本恒定，不随日志滚到 100MB 恶化（dinner D-029 同款窗口），
+  //     单次 grep -aF <event_id> 滤入临时文件后跑四条提取路径（=1=
+  //     received request / =2= nlg result 分段拼接 / =3= dispatching
+  //     status 状态流 / =4= handle_nlg_result 拼接）；
+  //   consume_tts_text_fetch（工作线程）：候选解析 + 统一决策
+  //     （consume_fetched_texts：任一候选命中即消化；全未命中打最长
+  //     候选观测行并解除去重标记，允许终态重查——候选可能残缺，分波/
+  //     折行场景 2026-10-27 现场需求）+ 语料匹配。
+  // worker 每 200ms 周期 drain 结果槽，匹配滞后 ≤200ms 无感
+  void queue_tts_text_fetch(const std::string & trace_id);
+  void consume_tts_text_fetch(const std::string & trace_id, const FetchLines & lines);
+  void drain_fetch_results();
+  // 回查线程侧：跑一次 SSH 合并命令（popen 阻塞读），按 =1=..=4= 标记
+  // 分段回收各路径首条输出。静态成员：FetchLines 为私有嵌套类型，匿名
+  // 命名空间自由函数无法命名（值捕获零 this 纪律由调用侧 lambda 保证）
+  static FetchLines ssh_fetch_lines(const std::string & cmd);
   // agent TTS 话术的语料匹配（含冷却），工作线程执行。trace_id = 话术
   // 来源 TTS（navigate/relocate 延迟触发挂起时等其终态用）。
   // 返回 true = 话术已被语料规则消化（命中，含冷却中/挂起），调用方
@@ -254,6 +290,13 @@ private:
   std::condition_variable queue_cv_;
   std::queue<std::function<void()>> queue_;
   std::atomic<bool> running_{true};
+
+  // ---- 异步话术回查（dinner D-029 同款）：回查线程写、worker 读。
+  // shared_ptr 保活：析构置 fetch_alive_ 不 join（阻塞 SSH 流读无法
+  // 可靠唤醒），在飞线程结束后自行退出，期间触碰的槽经 shared_ptr
+  // 无 UAF ----
+  std::shared_ptr<FetchShared> fetch_shared_;
+  std::shared_ptr<std::atomic<bool>> fetch_alive_;
 };
 
 }  // namespace guide_pulse
