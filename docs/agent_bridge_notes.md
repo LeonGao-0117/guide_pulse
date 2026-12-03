@@ -129,3 +129,49 @@ agent 自身产生的话术（唤醒回复、交互应答）TtsStatus.text 携�
    可实现「DDS 实时事件 → 按 trace_id 查日志取话术」的近实时衔接。
 3. **/aima/agent_show_text 本轮未发布**（全程零消息），字幕话题在该场景不可用。
 4. 唤醒词（拼音 yuan2 zai3 yuan2 zai3）、声源方位 doa、对话轮次均可在日志回溯。
+
+## 七、2026-12-03 固件升级日志体系突变（guide_pulse 已适配）
+
+**现象**：2026-12-01 15:34 运控板 agent 固件升级后，语音触发导航（要去看X，没问题
+→ navigate）全部失效——DDS 订阅正常（唤醒/TtsStatus 终态都有），但
+`AgentMonitor::fetch_tts_text` 按旧路径查不到话术，静默查空（仅 DEBUG 日志）。
+
+**根因**：agent 日志体系整体迁移，旧 `/robot/persist/log/agent/agent.log`
+冻结不再写入（12-01 15:34 后恒定不变），六条旧 grep 路径全部落空。
+
+**新日志结构**（实测 2026-12-03）：
+
+| 位置 | 内容 | 备注 |
+| --- | --- | --- |
+| `/robot/persist/log/logging/<boot_id>/<stamp>_<boot_id>-N-0_main.log.zst` | **统一日志（含 agent 全部模块）** | `<boot_id>` 为开机递增序号目录（0/1/2/…，**每次重启 +1，不能写死**）；zstd 压缩 ~5 分钟一卷、实时 flush；agent 行格式 `... I agent: [file.cpp:line] 消息` |
+| `/robot/persist/log/logging/<boot_id>/*_kernel.log.zst` | 内核日志 | 勿混 |
+| `/robot/persist/log/agent/voice_trace.jsonl` | 结构化事件（wakeup/asr_cloud/nlu/nlu_result/dialog/vad） | **无 TTS 回复文本** |
+| `/robot/persist/log/agent/tts_cache/<文本前缀>_<md5>_*.opus` | TTS 音频缓存（文件名含话术前缀） | 仅覆盖本地合成；云端音频直推不落 |
+| `/robot/persist/log/agent/logs/RunInfo_*.txt`、`trrodaily_*.txt` | TRRO 远程网关日志 | 与 agent 话术无关 |
+
+**TTS 话术可用的四条提取路径**（旧 text.done/audio.done JSON 行随旧日志消亡）：
+
+1. `TTSManager received request item_id=<trace> event_id=<event> ... text=话术 domain=xxx`
+   （本地/自产 + agent 本地合成；自产 domain=guide_pulse，agent 为 omnissdk）
+2. `received the last nlg result: 话术, event_id: <event_id>`（event_id = trace 剥
+   `item_0_` 前缀；NLG 流式按句分段一行一段，须全部分段拼接）
+3. `TTSManager dispatching status item_id=<trace> ... text="话术" domain="xxx" ...`
+   （同一 item 多次转发，前几行 text=""，末尾非空行最全）
+4. `DispatchManager::handle_nlg_result event_id: <event_id>, nlg_text: 话术, done: true`
+   （与 2 同内容不同打印路径，折行断点互补）
+
+**DDS 侧探针复核**（2026-12-03 真机）：
+
+- `TtsStatus.text` **仍然恒为空**，无法绕过日志回查；
+- `interaction_state` SPEAKING 的 trace_id 仍是 `item_0_event_xxx` 形态（剥前缀即
+  新日志 event_id），agent TTS 只发 PLAYING(2)+END(3/STOP 4)，不发 BEGIN；
+- guide_pulse 自产 PlayTts 的 trace 形如 `讲解:H_<uuid>`（含 CJK/冒号，过不了
+  safe_trace_id 白名单，fetch 静默跳过，等效自产过滤）；
+- `TtsStatusType` 新增枚举值 6/7（guide_pulse 自产播报路径观测到），终态仍为
+  3/4/5，现判定逻辑不受影响。
+
+**guide_pulse 适配**（`agent_monitor.cpp fetch_tts_text`）：动态定位最新 boot 目录
+`ls -dt logging/[0-9]*`，取最新 3 卷按时间正序（tac）单次 `zstd -dc | grep -aF
+<event_id>` 滤入临时文件（实测 <200ms）后跑四条路径；无 logging 目录（旧固件）
+自动回退旧 `agent.log*`。
+

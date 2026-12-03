@@ -167,11 +167,13 @@ private:
   void on_tts_msg(const aimdk_msgs::msg::TtsStatus::SharedPtr msg);
   void on_asr_msg(const aimdk_msgs::msg::AsrResult::SharedPtr msg);
   // 按 trace_id 回查运控板日志取 TTS 话术原文（工作线程执行，串行免锁）。
-  // 六条日志源（本地 TTS / text.done / dispatching status / audio.done /
-  // NLG 分段拼接 / handle_nlg_result 拼接）解析为候选后统一决策
-  //（consume_fetched_texts）：任一候选命中语料即消化；全未命中打最长
-  // 候选观测行并允许终态重查（候选可能残缺——分波/折行场景，2026-10-27
-  // 现场需求）。查到后触发 on_tts_text 并做语料匹配
+  // 日志源（2026-12-03 固件升级迁至统一日志
+  // /robot/persist/log/logging/<boot_id>/*_main.log.zst，zstd 压缩，无此
+  // 目录时自动回退旧 agent.log*）：四条提取路径（received request 请求行 /
+  // nlg result 分段拼接 / dispatching status 状态流 / handle_nlg_result
+  // 拼接）解析为候选后统一决策（consume_fetched_texts）：任一候选命中语料
+  // 即消化；全未命中打最长候选观测行并允许终态重查（候选可能残缺——分波/
+  // 折行场景，2026-10-27 现场需求）。查到后触发 on_tts_text 并做语料匹配
   void fetch_tts_text(const std::string & trace_id);
   // agent TTS 话术的语料匹配（含冷却），工作线程执行。trace_id = 话术
   // 来源 TTS（navigate/relocate 延迟触发挂起时等其终态用）。
