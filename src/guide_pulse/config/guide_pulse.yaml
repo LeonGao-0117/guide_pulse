@@ -41,6 +41,12 @@ guide_bridge:
     # 文字渲染中文字体（大脑板系统 Droid Sans Fallback 覆盖 CJK；
     # 缺失时文字上屏禁用并告警，二维码显示不受影响）
     display_text_font: "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf"
+    # 话术回查日志布局门控阈值（dinner D-033 同款，2026-12-03）：读本机
+    # /robot/software/firmware_version 提取版本段 ≥ 该值 = 新布局
+    # （logging/*/*_main.log.zst zstd 桶回查），否则旧布局（agent.log
+    # 平铺）——现场新旧固件机器人并存自动分流；解析失败保守旧版。
+    # 缺省 v1.1.10.0 = 新 SDK 自身版本号
+    firmware_version_new_log_min: "v1.1.10.0"
     # 真机航点导航：对接 t1_slam_nav_ws 的 /liwei_navigation/navigate
     # action（navigate=go / relocate=set_pose；接口文档见 t1_slam_nav_ws/
     # docs/NavigateAction.md）

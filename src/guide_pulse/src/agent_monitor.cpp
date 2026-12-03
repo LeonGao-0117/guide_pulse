@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <fstream>
 #include <utility>
 
 namespace guide_pulse
@@ -29,6 +30,8 @@ namespace
 // 全量 grep 线性恶化事故的解法；新布局 5 分钟桶本身就小，截尾仅为最坏
 // 情况兜底）。置于文件头匿名区：构造函数（布局门控 INFO）即需引用
 constexpr long kFetchWindowBytes = 33554432L;  // 32MB/文件
+
+constexpr char kFirmwareVersionPath[] = "/robot/software/firmware_version";
 
 // UTF-8 解码一个码点；失败返回 false（非法序列，调用方终止处理）
 bool decode_utf8(const std::string & s, std::size_t & i, std::uint32_t & cp)
@@ -132,6 +135,62 @@ std::string strip_item0_prefix(const std::string & trace_id)
   return trace_id;
 }
 
+bool firmware_version_at_least(const std::string & raw, const std::string & minimum)
+{
+  // 提取首个 v<数字>[.<数字>]{2,3} token：从每个 'v'/'V' 处尝试解析
+  // 三~四段全数字版本（v2d2 之类 v 后非纯数字段的假前缀解析失败自然
+  // 跳过继续找——qy2501_2_v2d2-soc1-v1.1.10.3-R-... 取到 v1.1.10.3）
+  const auto extract = [](const std::string & s, long out[4]) {
+      for (std::size_t i = 0; i < s.size(); ++i) {
+        if (s[i] != 'v' && s[i] != 'V') {
+          continue;
+        }
+        long seg[4] = {0, 0, 0, 0};
+        std::size_t pos = i + 1;
+        int got = 0;
+        bool ok = true;
+        for (int k = 0; k < 4; ++k) {
+          if (k > 0) {
+            if (pos < s.size() && s[pos] == '.') {
+              ++pos;
+            } else {
+              break;  // 无下一段：三段也合法
+            }
+          }
+          if (pos >= s.size() || s[pos] < '0' || s[pos] > '9') {
+            ok = false;
+            break;
+          }
+          long v = 0;
+          while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') {
+            v = v * 10 + (s[pos] - '0');
+            ++pos;
+          }
+          seg[k] = v;
+          ++got;
+        }
+        if (ok && got >= 3) {
+          for (int k = 0; k < 4; ++k) {
+            out[k] = seg[k];
+          }
+          return true;
+        }
+      }
+      return false;
+    };
+  long a[4] = {0, 0, 0, 0};
+  long b[4] = {0, 0, 0, 0};
+  if (!extract(raw, a) || !extract(minimum, b)) {
+    return false;  // 提取失败保守判旧（旧实现原样保留，dinner D-033 同款）
+  }
+  for (int k = 0; k < 4; ++k) {
+    if (a[k] != b[k]) {
+      return a[k] > b[k];
+    }
+  }
+  return true;  // 全等
+}
+
 FetchVerdict consume_fetched_texts(
   const std::vector<std::string> & candidates,
   const std::function<bool(const std::string &)> & matcher,
@@ -191,6 +250,20 @@ AgentMonitor::AgentMonitor(rclcpp::Node::SharedPtr node, const Config & config)
   // 在飞回查线程结束后自行退出，期间触碰的槽无 UAF ----
   fetch_shared_ = std::make_shared<FetchShared>();
   fetch_alive_ = std::make_shared<std::atomic<bool>>(true);
+  // ---- 回查日志布局门控（dinner D-033 同款）：读本机固件版本与阈值
+  // 做四段数值比较分流；解析失败保守旧版。现场新旧固件机器并存，勿删
+  // 旧布局路径 ----
+  {
+    std::ifstream fw_file(kFirmwareVersionPath);
+    std::getline(fw_file, firmware_version_);
+  }
+  use_new_agent_log_ =
+    firmware_version_at_least(firmware_version_, config_.firmware_version_new_log_min);
+  RCLCPP_INFO(
+    node_->get_logger(), "回查日志布局: %s（固件「%s」阈值 %s）",
+    use_new_agent_log_ ? "新版 logging/*/*_main.log.zst zstd 桶" :
+    "旧版 agent.log 平铺",
+    firmware_version_.c_str(), config_.firmware_version_new_log_min.c_str());
   // 回调工作线程：慢逻辑不阻塞 DDS 收包。空转唤醒周期顺带做延迟语料
   // 的超时兜底检查与回查结果槽抽干（锁外执行，不碰队列锁）
   worker_ = std::thread([this] {
@@ -481,22 +554,25 @@ void AgentMonitor::check_deferred_deadline()
 // /robot/persist/log/logging/<boot_id>/<stamp>_<boot_id>-N-0_main.log.zst
 //（<boot_id> 为开机递增序号目录，每次重启 +1，不能写死；zstd 压缩、
 // ~5 分钟一卷、实时 flush）。新日志里 agent 行格式
-// `... I agent: [file.cpp:line] 消息`，TTS 相关四条提取路径（无 logging
-// 目录时回退旧 agent.log*）：
+// `... I agent: [file.cpp:line] 消息`，六条提取路径并存（新旧固件机器人
+// 兼容——旧固件桶内无 =2=/=4= 两类行自然落空，勿删）：
 //   =1= 请求行（本地/自产 + agent 本地合成）：'TTSManager received request
 //       item_id=<trace> event_id=<event> priority=N text_len=N text=话术
 //       domain=xxx'——item_id 与 DDS trace_id 逐字相同（item_0_event_xxx
 //       或 event_xxx_后缀 两种形态都在）；自产播报 domain=guide_pulse
 //       （= tts_domain 配置），agent 为 omnissdk
-//   =2= 云端 NLG 结果：'received the last nlg result: 话术, event_id:
-//       <event_id>'——NLG 流式按句分段一行一段，须全部分段拼接
+//   =2= 云端流式 text.done JSON（旧固件主路径）："text":"话术"
 //   =3= 状态流：'TTSManager dispatching status item_id=<trace> ... text="话术"
 //       domain="xxx" ...'——同一 item 多次转发，text 前几行为空、末尾
 //       非空行文本最全，故剔 text="" 后取最后一条
-//   =4= NLG 补强源：'DispatchManager::handle_nlg_result event_id: <event_id>,
-//       nlg_text: 话术, done: true'——与 =2= 同内容不同打印路径（行前缀
-//       长度不同，折行断点大概率错开），作 =2= 折行残缺时的额外候选
-// 窗口（dinner D-029 成本恒定思想）：按文件截 32MB 尾窗物化一次四条
+//   =4= 云端音频收尾 response.audio.done JSON（旧固件全量源，写入偏晚
+//       靠终态重查兜底）
+//   =5= 云端 NLG 结果：'received the last nlg result: 话术, event_id:
+//       <event_id>'——NLG 流式按句分段一行一段，须全部分段拼接
+//   =6= NLG 补强源：'DispatchManager::handle_nlg_result event_id: <event_id>,
+//       nlg_text: 话术, done: true'——与 =5= 同内容不同打印路径（行前缀
+//       长度不同，折行断点大概率错开），作 =5= 折行残缺时的额外候选
+// 窗口（dinner D-029 成本恒定思想）：按文件截 32MB 尾窗物化一次六条
 // grep 共享——检索键全锚定当前 trace（utterance 级新鲜度），成本不随
 // 日志滚到 100MB 恶化；新布局解压后截尾、旧布局 tail -c。
 // ---------------------------------------------------------------------------
@@ -560,10 +636,10 @@ std::string base64_encode(const std::string & in)
 
 }  // namespace
 
-// 静态成员定义：跑一次 SSH 合并命令，按 =1=..=4= 标记分段回收各路径
+// 静态成员定义：跑一次 SSH 合并命令，按 =1=..=6= 标记分段回收各路径
 // 首条输出行（空串 = 未查到/失败）。定义为类成员而非自由函数——
 // FetchLines 为私有嵌套类型，匿名命名空间函数无法命名
-// 注意 =2=/=4= 的 NLG 分段拼接是 `tr '\n' ' '` 拼成的一行（可能不全），
+// 注意 =5=/=6= 的 NLG 分段拼接是 `tr '\n' ' '` 拼成的一行（可能不全），
 // 其余各路径取首条命中行
 AgentMonitor::FetchLines AgentMonitor::ssh_fetch_lines(const std::string & cmd)
 {
@@ -581,14 +657,20 @@ AgentMonitor::FetchLines AgentMonitor::ssh_fetch_lines(const std::string & cmd)
     if (line == "=2=") {section = 2; continue;}
     if (line == "=3=") {section = 3; continue;}
     if (line == "=4=") {section = 4; continue;}
+    if (line == "=5=") {section = 5; continue;}
+    if (line == "=6=") {section = 6; continue;}
     if (line.empty()) {continue;}
     if (section == 1 && out.local_line.empty()) {
       out.local_line = line;
-    } else if (section == 2 && out.nlg_line.empty()) {
-      out.nlg_line = line;
+    } else if (section == 2 && out.cloud_line.empty()) {
+      out.cloud_line = line;
     } else if (section == 3 && out.stream_line.empty()) {
       out.stream_line = line;
-    } else if (section == 4 && out.nlg2_line.empty()) {
+    } else if (section == 4 && out.audio_line.empty()) {
+      out.audio_line = line;
+    } else if (section == 5 && out.nlg_line.empty()) {
+      out.nlg_line = line;
+    } else if (section == 6 && out.nlg2_line.empty()) {
       out.nlg2_line = line;
     }
   }
@@ -609,41 +691,54 @@ void AgentMonitor::queue_tts_text_fetch(const std::string & trace_id)
   }
   std::thread(
     [alive = fetch_alive_, shared = fetch_shared_, target = config_.ssh_target,
-      password = config_.ssh_password, trace = trace_id]() {
+      password = config_.ssh_password, newlog = use_new_agent_log_, trace = trace_id]() {
       // 路径5/6 检索用的 event_id：trace 为 item_0_event_xxx 形态时剥
       // 前缀（白名单字符集剥前缀后仍安全；非该前缀原样参与匹配）。
       // 注意 =2=/=4= 按完整 trace 过滤的 JSON 行内含 event_id 子串，
       // 事件级预滤不丢行
       const std::string event_id = strip_item0_prefix(trace);
       const std::string win = std::to_string(kFetchWindowBytes);
-      // 窗口物化一次、四条 grep 共享（dinner D-029 成本恒定：按文件截
+      // 窗口物化一次、六条 grep 共享（dinner D-029 成本恒定：按文件截
       // 32MB 尾窗——旧 agent.log 滚到 100MB 全量 grep 线性恶化事故的
-      // 解法；新布局 5 分钟桶本身小，截尾仅为最坏情况兜底）。布局由
-      // 板端自探测（有 logging 目录走 zstd 桶，无则 agent.log 平铺）
+      // 解法；新布局 5 分钟桶本身小，截尾仅为最坏情况兜底）。新布局
+      // 定位最新 boot 目录取最新 3 卷 tac 时间正序（跨卷 tail -1 取
+      // 最新、NLG 拼接正序），再单次 grep -aF <event_id> 滤入临时
+      // 文件（仅数十行）
+      const std::string window_src =
+        newlog
+        ? "D=$(ls -dt /robot/persist/log/logging/[0-9]* 2>/dev/null | head -1); "
+          "F=$(ls -t \"$D\"/*_main.log.zst 2>/dev/null | head -3 | tac); "
+          "T=$(mktemp); trap 'rm -f \"$T\"' EXIT; "
+          "if [ -n \"$F\" ]; then "
+          "for f in $F; do zstd -dc \"$f\" 2>/dev/null | tail -c " + win + "; done "
+          "| grep -aF '" + event_id + "' > \"$T\"; fi; "
+        : "F=$(ls -t /robot/persist/log/agent/agent.log* 2>/dev/null | head -2 | tac); "
+          "T=$(mktemp); trap 'rm -f \"$T\"' EXIT; "
+          "for f in $F; do tail -c " + win + " \"$f\"; done "
+          "| grep -aF '" + event_id + "' > \"$T\"; ";
       const std::string remote =
-        "D=$(ls -dt /robot/persist/log/logging/[0-9]* 2>/dev/null | head -1); "
-        "F=$(ls -t \"$D\"/*_main.log.zst 2>/dev/null | head -3 | tac); "
-        "T=$(mktemp); trap 'rm -f \"$T\"' EXIT; "
-        "if [ -n \"$F\" ]; then "
-        "for f in $F; do zstd -dc \"$f\" 2>/dev/null | tail -c " + win + "; done "
-        "| grep -aF '" + event_id + "' > \"$T\"; "
-        "else "
-        "F=$(ls -t /robot/persist/log/agent/agent.log* 2>/dev/null | head -2 | tac); "
-        "for f in $F; do tail -c " + win + " \"$f\"; done "
-        "| grep -aF '" + event_id + "' > \"$T\"; fi; "
+        window_src +
         "echo =1=; "
         "grep -a 'received request item_id=" + trace + " ' \"$T\""
         " | tail -1 | grep -ao ' text=.*'; echo; "
         "echo =2=; "
-        "grep -a 'received the last nlg result' \"$T\""
-        " | grep -a \"event_id: " + event_id + "$\""
-        " | sed 's/^.*nlg result: //; s/, event_id: [^,]*$//'"
-        " | tr '\\n' ' '; echo; "
+        "grep -a 'text.done' \"$T\" | head -1"
+        " | grep -o '\"text\":\"[^\"]*\"' | cut -d'\"' -f4; "
         "echo =3=; "
         "grep -a 'dispatching status item_id=" + trace + " ' \"$T\""
         " | grep -ao 'text=\"[^\"]*\" domain=\"[^\"]*\"'"
         " | grep -av '^text=\"\"' | tail -1; "
         "echo =4=; "
+        "grep -a 'response.audio.done' \"$T\""
+        " | grep -a '\"item_id\":\"" + trace + "\"' | tail -1"
+        " | grep -o '\"text\":\"[^\"]*\"' | cut -d'\"' -f4"
+        " | sed 's/\\\\n/ /g; s/\\\\t/ /g'; "
+        "echo =5=; "
+        "grep -a 'received the last nlg result' \"$T\""
+        " | grep -a \"event_id: " + event_id + "$\""
+        " | sed 's/^.*nlg result: //; s/, event_id: [^,]*$//'"
+        " | tr '\\n' ' '; echo; "
+        "echo =6=; "
         "grep -a 'handle_nlg_result event_id: " + event_id + "' \"$T\""
         " | sed 's/^.*nlg_text: //; s/, done: .*$//'"
         " | tr '\\n' ' '; echo;";
@@ -656,7 +751,8 @@ void AgentMonitor::queue_tts_text_fetch(const std::string & trace_id)
       FetchLines lines;
       for (int attempt = 0; attempt < 2; ++attempt) {
         lines = ssh_fetch_lines(cmd);
-        const bool any = !lines.local_line.empty() || !lines.stream_line.empty() ||
+        const bool any = !lines.local_line.empty() || !lines.cloud_line.empty() ||
+          !lines.stream_line.empty() || !lines.audio_line.empty() ||
           !lines.nlg_line.empty() || !lines.nlg2_line.empty();
         if (any || !alive->load()) {
           break;
@@ -712,10 +808,10 @@ void AgentMonitor::consume_tts_text_fetch(
       }
     }
   }
-  // 路径 2：云端 NLG 分段拼接文本——可能不全（折行分段取不到，
-  // 2026-10-21 送客场景即缺「您这边请！热情相送，」折行段）
-  if (!out.nlg_line.empty()) {
-    candidates.push_back(out.nlg_line);
+  // 路径 2：云端流式 text.done —— 输出已是纯文本（旧固件主路径；新
+  // 固件桶内无该类行自然落空）
+  if (!out.cloud_line.empty()) {
+    candidates.push_back(out.cloud_line);
   }
   // 路径 3：TTS 状态流——输出形如 text="话术" domain="omnissdk"
   //（同一 item 多次转发，剔 text="" 后末条文本最全；话术中可能夹
@@ -738,7 +834,18 @@ void AgentMonitor::consume_tts_text_fetch(
       }
     }
   }
-  // 路径 4：handle_nlg_result 分段拼接文本（=2= 折行互补源，同上
+  // 路径 4：云端音频收尾 audio.done 全量文本（旧固件全量源，内部换行
+  // 转义已在命令侧 sed 还原为空格；写入偏晚，SPEAKING 早查落空靠
+  // 终态重查兜底）
+  if (!out.audio_line.empty()) {
+    candidates.push_back(out.audio_line);
+  }
+  // 路径 5：云端 NLG 分段拼接文本——可能不全（折行分段取不到，
+  // 2026-10-21 送客场景即缺「您这边请！热情相送，」折行段）
+  if (!out.nlg_line.empty()) {
+    candidates.push_back(out.nlg_line);
+  }
+  // 路径 6：handle_nlg_result 分段拼接文本（=5= 折行互补源，同上
   // 可能不全；未命中不消化，等终态重查）
   if (!out.nlg2_line.empty()) {
     candidates.push_back(out.nlg2_line);

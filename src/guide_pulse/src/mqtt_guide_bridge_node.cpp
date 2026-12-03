@@ -430,6 +430,12 @@ void MqttGuideBridgeNode::declare_and_load_params()
   // 置空串禁用直读，回退纯日志回查）
   declare_parameter<std::string>(
     "agent_monitor.show_text_topic", "/aima/agent_show_text");
+  // 回查日志布局门控阈值（dinner D-033 同款）：本机 /robot/software/
+  // firmware_version 提取版本段 ≥ 该值 = 新布局（logging zstd 桶），
+  // 否则旧布局（agent.log 平铺）；解析失败保守旧版。缺省 = 新 SDK
+  // 自身版本号
+  declare_parameter<std::string>(
+    "agent_monitor.firmware_version_new_log_min", "v1.1.10.0");
 
   // ---- 迎宾变形（scene=welcome 时确保人形形态，直调厂家运控）----
   // 参数由 McTransform 模块消费（构造见 start()），此处仅声明默认值

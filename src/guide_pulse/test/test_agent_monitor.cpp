@@ -15,7 +15,42 @@ using guide_pulse::normalize_phrase_text;
 using guide_pulse::phrase_matches;
 using guide_pulse::consume_fetched_texts;
 using guide_pulse::strip_item0_prefix;
+using guide_pulse::firmware_version_at_least;
 using guide_pulse::FetchVerdict;
+
+// 回查日志布局门控的版本比较（dinner D-033 同款）：混杂前后缀提取
+// 首 个 v 数字段 token、四段数值序（9 < 10 非字典序）、解析失败保守
+// 判旧
+TEST(FirmwareVersionAtLeast, ExtractsFromMixedStringAndCompares)
+{
+  // 本机实测格式：前缀含 v2d2 假 v 段（v 后非数字，必须跳过）
+  EXPECT_TRUE(firmware_version_at_least(
+      "qy2501_2_v2d2-soc1-v1.1.10.3-R-202611100925", "v1.1.10.0"));
+  EXPECT_TRUE(firmware_version_at_least(
+      "qy2501_2_v2d2-soc0-v1.1.10.3-R-202611100925", "v1.1.10.0"));
+  // 相等即新布局
+  EXPECT_TRUE(firmware_version_at_least("v1.1.10.0", "v1.1.10.0"));
+  // 四段数值序：9 < 10（字典序会判错）；三段必需（dinner 同款
+  // v<maj>.<min>.<patch>[.<build>]），缺省第四段补 0
+  EXPECT_TRUE(firmware_version_at_least("v1.1.10.0", "v1.1.9.15"));
+  EXPECT_FALSE(firmware_version_at_least("v1.1.9.15", "v1.1.10.0"));
+  EXPECT_TRUE(firmware_version_at_least("v1.1.10", "v1.1.9"));
+  EXPECT_FALSE(firmware_version_at_least("v1.1.9", "v1.1.10"));
+  EXPECT_TRUE(firmware_version_at_least("v1.1.10", "v1.1.10.0"));
+  EXPECT_TRUE(firmware_version_at_least("v1.1.10.0", "v1.1.10"));
+  EXPECT_FALSE(firmware_version_at_least("v1.1", "v1.1.0.1"));
+  // 前后缀（test- 等）无关
+  EXPECT_TRUE(firmware_version_at_least("test-v1.1.11.2-rc", "v1.1.10.0"));
+}
+
+TEST(FirmwareVersionAtLeast, UnparsableIsConservativeOld)
+{
+  EXPECT_FALSE(firmware_version_at_least("", "v1.1.10.0"));
+  EXPECT_FALSE(firmware_version_at_least("no-version-here", "v1.1.10.0"));
+  EXPECT_FALSE(firmware_version_at_least("vabc-def", "v1.1.10.0"));
+  EXPECT_FALSE(firmware_version_at_least("v1.1.10.0", ""));
+  EXPECT_FALSE(firmware_version_at_least("v1.1.10.0", "nonsense"));
+}
 
 // trace 形态归一：剥 item_0_ 前缀（幂等）；字幕流 session_id（无前缀）
 // 与 TtsStatus/interaction_state trace（带前缀）须归一到同形态才能

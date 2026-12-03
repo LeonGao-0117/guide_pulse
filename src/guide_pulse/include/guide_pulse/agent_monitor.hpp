@@ -85,6 +85,13 @@ bool phrase_matches(const std::string & asr_text, const std::string & phrase);
 // 挂起，navigate 等延迟语料要等 15s 超时兜底才触发
 std::string strip_item0_prefix(const std::string & trace_id);
 
+// 回查日志布局门控的版本比较（dinner D-033 同款）：从 raw 混杂串提取
+// 首个 v<数字>[.<数字>]{2,3} 版本 token（与前后缀无关，跳过 v2d2 之类
+// 「v 后非数字段」的假前缀——如 qy2501_2_v2d2-soc1-v1.1.10.3-R-... 取
+// v1.1.10.3），与 minimum 做四段数值序比较（缺段补 0，按数值而非字典
+// 序，9 < 10）。任一侧提取失败返回 false（保守判旧，旧实现原样保留）
+bool firmware_version_at_least(const std::string & raw, const std::string & minimum);
+
 // TTS 话术回查（fetch_tts_text）多源候选的匹配决策结果
 enum class FetchVerdict
 {
@@ -150,6 +157,12 @@ public:
     // PlayTts 回流事件，话术在请求侧已知且运控板日志无对应记录）；
     // 空 = 不过滤
     std::string self_domain;
+    // 回查日志布局门控阈值（dinner D-033 同款）：构造读本机
+    // /robot/software/firmware_version 提取版本段与该阈值做四段数值
+    // 比较，≥阈值 = 新布局（logging/*/*_main.log.zst zstd 桶），否则
+    // 旧布局（agent.log 平铺）——现场新旧固件机器并存按此分流，勿删
+    // 旧路径。缺省 v1.1.10.0 = 新 SDK 自身版本号（与 deploy 口径一致）
+    std::string firmware_version_new_log_min{"v1.1.10.0"};
   };
 
   // ---- 业务回调（构造后注入，在工作线程串行执行；未设置则忽略）----
@@ -177,15 +190,18 @@ public:
   void set_navigate_rules(std::vector<PhraseRule> rules);
 
 private:
-  // 回查线程与 worker 的结果交换槽（一次 SSH 的四条提取路径产出）。
+  // 回查线程与 worker 的结果交换槽（一次 SSH 的六条提取路径产出）。
   // FetchLines 定义在类内供 consume_tts_text_fetch 签名使用；回查线程
   // 只触碰值捕获状态与本槽（shared_ptr 保活），零 this 依赖
   struct FetchLines
   {
     std::string local_line;   // =1= 请求行输出：形如 " text=话术 domain=xxx"
+    std::string cloud_line;   // =2= text.done 输出：纯话术文本（旧固件）
     std::string stream_line;  // =3= 状态流输出：形如 "text=\"话术\" domain=\"xxx\""
-    std::string nlg_line;     // =2= nlg 分段话术拼接（可能不全，折行分段取不到）
-    std::string nlg2_line;    // =4= handle_nlg_result 话术拼接（=2= 折行互补源）
+    std::string audio_line;   // =4= audio.done 输出：全量话术（旧固件，
+                              //   \n 转义已还原为空格）
+    std::string nlg_line;     // =5= nlg 分段话术拼接（可能不全，折行分段取不到）
+    std::string nlg2_line;    // =6= handle_nlg_result 话术拼接（=5= 折行互补源）
   };
   struct FetchResult
   {
@@ -216,11 +232,15 @@ private:
   //   queue_tts_text_fetch（工作线程）：trace 去重 + 白名单守卫 + 派发
   //     detached 回查线程（值捕获零 this，析构置 fetch_alive_ 后线程
   //     自行退出，共享槽经 shared_ptr 保活无 UAF）；
-  //   回查线程：两次尝试（600ms 间隔）跑 SSH 命令——按文件截 32MB 尾窗
-  //     成本恒定，不随日志滚到 100MB 恶化（dinner D-029 同款窗口），
-  //     单次 grep -aF <event_id> 滤入临时文件后跑四条提取路径（=1=
-  //     received request / =2= nlg result 分段拼接 / =3= dispatching
-  //     status 状态流 / =4= handle_nlg_result 拼接）；
+  //   回查线程：两次尝试（600ms 间隔）跑 SSH 命令——按固件门控选窗口
+  //     源（新版 logging/*/*_main.log.zst zstd 桶 / 旧版 agent.log 平铺，
+  //     各截 32MB/文件尾窗成本恒定，不随日志滚到 100MB 恶化——dinner
+  //     D-029 同款窗口），单次 grep -aF <event_id> 滤入临时文件后跑
+  //     六条提取路径（=1= received request 请求行 / =2= text.done JSON /
+  //     =3= dispatching status 状态流 / =4= audio.done JSON / =5= nlg
+  //     result 分段拼接 / =6= handle_nlg_result 拼接。=2=/=4= 为旧固件
+  //     路径——新固件桶内无该两类行自然落空，全路径并存新旧版本机器人
+  //     兼容，勿删）；
   //   consume_tts_text_fetch（工作线程）：候选解析 + 统一决策
   //     （consume_fetched_texts：任一候选命中即消化；全未命中打最长
   //     候选观测行并解除去重标记，允许终态重查——候选可能残缺，分波/
@@ -229,7 +249,7 @@ private:
   void queue_tts_text_fetch(const std::string & trace_id);
   void consume_tts_text_fetch(const std::string & trace_id, const FetchLines & lines);
   void drain_fetch_results();
-  // 回查线程侧：跑一次 SSH 合并命令（popen 阻塞读），按 =1=..=4= 标记
+  // 回查线程侧：跑一次 SSH 合并命令（pop 阻塞读），按 =1=..=6= 标记
   // 分段回收各路径首条输出。静态成员：FetchLines 为私有嵌套类型，匿名
   // 命名空间自由函数无法命名（值捕获零 this 纪律由调用侧 lambda 保证）
   static FetchLines ssh_fetch_lines(const std::string & cmd);
@@ -292,11 +312,14 @@ private:
   std::atomic<bool> running_{true};
 
   // ---- 异步话术回查（dinner D-029 同款）：回查线程写、worker 读。
-  // shared_ptr 保活：析构置 fetch_alive_ 不 join（阻塞 SSH 流读无法
+  // shared_ptr 保活：析构只置 fetch_alive_ 不 join（阻塞 SSH 流读无法
   // 可靠唤醒），在飞线程结束后自行退出，期间触碰的槽经 shared_ptr
-  // 无 UAF ----
+  // 无 UAF。use_new_agent_log_ / firmware_version_ 构造解析一次，之后
+  // 只读（回查线程值捕获）----
   std::shared_ptr<FetchShared> fetch_shared_;
   std::shared_ptr<std::atomic<bool>> fetch_alive_;
+  bool use_new_agent_log_{false};       // 构造时固件门控判定的布局
+  std::string firmware_version_;        // 本机 firmware_version 原文（日志用）
 };
 
 }  // namespace guide_pulse

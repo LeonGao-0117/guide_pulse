@@ -221,6 +221,8 @@ int main(int argc, char ** argv)
   // self_domain 过滤自产播报回环（话术请求侧已知，运控板日志无记录）
   monitor_cfg.fetch_tts_text =
     node->get_parameter("agent_monitor.fetch_tts_text").as_bool();
+  monitor_cfg.firmware_version_new_log_min =
+    node->get_parameter("agent_monitor.firmware_version_new_log_min").as_string();
   monitor_cfg.ssh_target =
     node->get_parameter("display_remote_user").as_string() + "@" +
     node->get_parameter("display_remote_host").as_string();
