@@ -63,6 +63,11 @@ TtsClient::Result TtsClient::call_play_tts(
   request->tts_req.trace_id = trace_id_suffix;
   request->tts_req.is_interrupted = is_interrupted;
 
+  // 在发出 PlayTts 前登记自产 trace 前缀，确保严格早于回流的 TtsStatus
+  if (on_trace_sent && !trace_id_suffix.empty()) {
+    on_trace_sent(trace_id_suffix);
+  }
+
   // 受理耗时可暴露长文本逼近超时的情况；成败与耗时由调用方日志输出
   const auto sent_at = std::chrono::steady_clock::now();
   auto future = client_->async_send_request(request);

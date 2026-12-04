@@ -75,6 +75,11 @@ public:
   // 空表均通知——规则状态与表保持一致）。未设置 = no-op
   std::function<void(const std::vector<PointMapEntry> &)> on_point_map_updated;
 
+  // 本进程即将发送自产 PlayTts 时的 trace_id 通知（main.cpp 注入给
+  // AgentMonitor::register_self_trace_prefix，用于跳过自产播报的无用 SSH
+  // 回查；start() 构建 TtsClient 时透传给 tts_->on_trace_sent）
+  std::function<void(const std::string &)> on_self_tts_trace;
+
 private:
   // ---- mqtt::callback ----
   void connected(const std::string & cause) override;

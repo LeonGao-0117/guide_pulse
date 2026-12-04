@@ -821,6 +821,9 @@ bool MqttGuideBridgeNode::start()
   tts_ = std::make_unique<TtsClient>(
     shared_from_this(), tts_service_name_, tts_domain_,
     tts_request_timeout_seconds_, stop_text_);
+  if (on_self_tts_trace) {
+    tts_->on_trace_sent = on_self_tts_trace;
+  }
 
   // ---- 屏幕二维码显示（迎宾场景，v0.22.0）----
   // PlayEmotion 服务由运控板执行：MP4 须先 scp 推送（remote_* 配置）。

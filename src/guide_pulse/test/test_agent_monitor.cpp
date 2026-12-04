@@ -15,8 +15,54 @@ using guide_pulse::normalize_phrase_text;
 using guide_pulse::phrase_matches;
 using guide_pulse::consume_fetched_texts;
 using guide_pulse::strip_item0_prefix;
+using guide_pulse::trace_matches_session_or_prefix;
+using guide_pulse::merge_show_text_chunk;
 using guide_pulse::firmware_version_at_least;
 using guide_pulse::FetchVerdict;
+
+// trace 归属判定：统一覆盖云端 item_0_event_xxx、本地带随机后缀
+// event_xxx_405W5...、自产 PlayTts navigate_depart_xxx 三种真实形态，
+// 且要求 '_' 边界防短前缀误吞无关 ID
+TEST(TraceMatchesSessionOrPrefix, ExactAndUnderscorePrefix)
+{
+  // 云端对话（带 item_0_ 前缀）
+  EXPECT_TRUE(trace_matches_session_or_prefix("item_0_event_abc123", "event_abc123"));
+  // 本地技能 / 唤醒应答（带随机后缀）
+  EXPECT_TRUE(trace_matches_session_or_prefix("event_abc123_405W5NNh", "event_abc123"));
+  EXPECT_TRUE(trace_matches_session_or_prefix("item_0_event_abc123_s1", "event_abc123"));
+  // 自产 PlayTts（前缀 + 随机后缀 / 原样）
+  EXPECT_TRUE(trace_matches_session_or_prefix("navigate_depart_46hF4EoS", "navigate_depart"));
+  EXPECT_TRUE(trace_matches_session_or_prefix("navigate_depart", "navigate_depart"));
+  // 负例：无 '_' 边界不得误吞、空串不得命中、不相关 ID 不命中
+  EXPECT_FALSE(trace_matches_session_or_prefix("event_abc1234", "event_abc123"));
+  EXPECT_FALSE(trace_matches_session_or_prefix("item_0_event_other", "event_abc123"));
+  EXPECT_FALSE(trace_matches_session_or_prefix("", "event_abc123"));
+  EXPECT_FALSE(trace_matches_session_or_prefix("event_abc123", ""));
+}
+
+// 字幕流分片合并：重复全文不重拼、累计全文替换、增量分片累加防跨片截断
+TEST(MergeShowTextChunk, DedupReplaceAndAppend)
+{
+  std::string acc;
+  // 首包直接写入
+  EXPECT_TRUE(merge_show_text_chunk(acc, "好嘞，您跟我来！"));
+  EXPECT_EQ(acc, "好嘞，您跟我来！");
+  // 空包与完全重复包不更新
+  EXPECT_FALSE(merge_show_text_chunk(acc, ""));
+  EXPECT_FALSE(merge_show_text_chunk(acc, "好嘞，您跟我来！"));
+  // 增量分片累加拼接（跨片固定语料可完整匹配）
+  EXPECT_TRUE(merge_show_text_chunk(acc, "要去看腾势 B5，没问题"));
+  EXPECT_EQ(acc, "好嘞，您跟我来！要去看腾势 B5，没问题");
+  EXPECT_TRUE(phrase_matches(acc, "要去看腾势 B5，没问题"));
+  // 重复子串不重拼
+  EXPECT_FALSE(merge_show_text_chunk(acc, "要去看腾势 B5，没问题"));
+
+  // 累计全文模式（上游每次发从头累计的文本）：替换为更全版本而非重复拼
+  std::string cumulative;
+  EXPECT_TRUE(merge_show_text_chunk(cumulative, "要去看比亚迪"));
+  EXPECT_TRUE(merge_show_text_chunk(cumulative, "要去看比亚迪M6，没问题"));
+  EXPECT_EQ(cumulative, "要去看比亚迪M6，没问题");
+}
 
 // 回查日志布局门控的版本比较（dinner D-033 同款）：混杂前后缀提取
 // 首 个 v 数字段 token、四段数值序（9 < 10 非字典序）、解析失败保守

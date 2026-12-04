@@ -233,6 +233,12 @@ int main(int argc, char ** argv)
   // 独立子节点——launch 的 __node remap 会把同进程手动创建的节点改名
   // 成同名，触发 rosout 同名冲突 WARN）
   auto agent_monitor = std::make_shared<guide_pulse::AgentMonitor>(node, monitor_cfg);
+  // 自产播报 trace 前缀透传（在 node->start() 创建 TtsClient 之前注入）：
+  // 每次 PlayTts 发出前登记其 trace_id，AgentMonitor 据此直接跳过自产
+  // 播报的 SSH 日志回查
+  node->on_self_tts_trace = [agent_monitor](const std::string & trace_prefix) {
+      agent_monitor->register_self_trace_prefix(trace_prefix);
+    };
   // 导航语料动态生成（2026-10-19 现场需求）：点位设置（point_map）下发
   // 或启动加载持久化表后，除迎宾点外每个点位按模板生成匹配语料——
   // 语料随表走，App 改点位即生效，无需改 yaml 重启。模板 {point} 替换

@@ -12,6 +12,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -56,6 +57,10 @@ public:
 
   // 停止：最高优先级抢占播报（见文件头说明）。
   Result stop(const std::string & trace_id = {});
+
+  // 每次即将发送 PlayTts 前的 trace_id 通知（可选）：供 AgentMonitor 提前
+  // 登记自产播报前缀，跳过对本进程播报的无效 SSH 日志回查
+  std::function<void(const std::string &)> on_trace_sent;
 
 private:
   Result call_play_tts(

@@ -31,6 +31,12 @@ namespace
 // 情况兜底）。置于文件头匿名区：构造函数（布局门控 INFO）即需引用
 constexpr long kFetchWindowBytes = 33554432L;  // 32MB/文件
 
+// 3/5 秒决策窗（2026-12-04 真机实测）：SPEAKING 常比字幕流早到，陪伴/
+// 短应答类语句字幕迟到 3.7~4s（云端大模型回复则即时到达）——决策窗取
+// 5s 覆盖实测最大迟到；到期仍未见字幕才真派 SSH（真丢包/旧固件/本地
+// 技能不发字幕的兜底，旧固件兜底回查固定晚 5s 无体感）
+constexpr int kShowTextDecisionWindowSeconds = 5;
+
 constexpr char kFirmwareVersionPath[] = "/robot/software/firmware_version";
 
 // UTF-8 解码一个码点；失败返回 false（非法序列，调用方终止处理）
@@ -133,6 +139,41 @@ std::string strip_item0_prefix(const std::string & trace_id)
     return trace_id.substr(sizeof(kPrefix) - 1);
   }
   return trace_id;
+}
+
+bool trace_matches_session_or_prefix(
+  const std::string & trace_id, const std::string & base)
+{
+  if (base.empty() || trace_id.empty()) {
+    return false;
+  }
+  const std::string norm = strip_item0_prefix(trace_id);
+  if (norm == base) {
+    return true;
+  }
+  return norm.size() > base.size() &&
+         norm.compare(0, base.size(), base) == 0 &&
+         norm[base.size()] == '_';
+}
+
+bool merge_show_text_chunk(std::string & accumulated, const std::string & chunk)
+{
+  if (chunk.empty()) {
+    return false;
+  }
+  if (accumulated.empty()) {
+    accumulated = chunk;
+    return true;
+  }
+  if (accumulated.find(chunk) != std::string::npos) {
+    return false;  // 重复包或已被包含（如 START/CONTENT 重复携带全文）
+  }
+  if (chunk.find(accumulated) != std::string::npos) {
+    accumulated = chunk;  // 上游发的是更全的累计全文，直接替换
+    return true;
+  }
+  accumulated += chunk;  // 增量分片：累加拼接防跨片切开固定语料
+  return true;
 }
 
 bool firmware_version_at_least(const std::string & raw, const std::string & minimum)
@@ -283,6 +324,7 @@ AgentMonitor::AgentMonitor(rclcpp::Node::SharedPtr node, const Config & config)
         check_deferred_deadline();
       }
       drain_fetch_results();
+      process_pending_fetches();  // 5 秒决策窗复查：字幕覆盖即撤单，到期派 SSH
     }
   });
 }
@@ -405,17 +447,82 @@ void AgentMonitor::on_show_text_msg(const AgentShowText::SharedPtr msg)
 }
 
 // ---------------------------------------------------------------------------
-// 字幕流话术直读（工作线程串行执行，成员免锁）
+// 字幕流话术直读（工作线程串行执行，成员免锁，按到达态智能兜底）
 // ---------------------------------------------------------------------------
 void AgentMonitor::handle_show_text(const std::string & text, const std::string & session_id)
 {
-  if (match_phrases(text, session_id)) {
-    // 命中消化：该 session 两种 trace 形态一并标记已查，抑制后续
-    // SPEAKING/TtsStatus 触发的日志回查（重复跑浪费一次 SSH 且观测行
-    // 双打；冷却本就防重复触发，此处纯为省回查与降噪）
-    fetched_traces_.insert(session_id);
-    fetched_traces_.insert("item_0_" + session_id);
+  // 空 session_id 兜底：无法按会话拼接或登记，直接单条尝试匹配
+  if (session_id.empty()) {
+    if (!match_phrases(text, "")) {
+      auto cb = on_tts_text;
+      emit([cb, text] { if (cb) cb("", text); });
+    }
+    return;
   }
+  // 有界会话表（上限 64 轮，FIFO 淘汰防长跑内存增长）
+  auto it = show_text_sessions_.find(session_id);
+  if (it == show_text_sessions_.end()) {
+    if (show_text_order_.size() >= 64U) {
+      show_text_sessions_.erase(show_text_order_.front());
+      show_text_order_.pop_front();
+    }
+    show_text_order_.push_back(session_id);
+    it = show_text_sessions_.emplace(session_id, ShowTextSession{}).first;
+  }
+  auto & session = it->second;
+  const bool updated = merge_show_text_chunk(session.text, text);
+  if (session.matched) {
+    return;  // 本轮已命中语料消化，后续重复/尾巴分片不再处理
+  }
+  if (match_phrases(session.text, session_id)) {
+    session.matched = true;
+    return;
+  }
+  // 普通闲聊/唤醒应答（未命中语料）：本轮已收到字幕，直接在毫秒级
+  // 打印观测行；session_id 已登记在 show_text_sessions_，后续
+  // SPEAKING/TtsStatus 会被 is_covered_by_show_text 拦下，省去 SSH
+  if (updated) {
+    auto cb = on_tts_text;
+    const std::string observed = session.text;
+    emit([cb, session_id, observed] { if (cb) cb(session_id, observed); });
+  }
+}
+
+bool AgentMonitor::is_covered_by_show_text(const std::string & trace_id) const
+{
+  for (const auto & sid : show_text_order_) {
+    if (trace_matches_session_or_prefix(trace_id, sid)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool AgentMonitor::is_self_tts_trace(const std::string & trace_id) const
+{
+  for (const auto & prefix : self_trace_prefix_order_) {
+    if (trace_matches_session_or_prefix(trace_id, prefix)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void AgentMonitor::register_self_trace_prefix(const std::string & prefix)
+{
+  if (prefix.empty()) {
+    return;
+  }
+  emit([this, prefix] {
+      if (!self_trace_prefix_set_.insert(prefix).second) {
+        return;  // 已登记过
+      }
+      if (self_trace_prefix_order_.size() >= 64U) {
+        self_trace_prefix_set_.erase(self_trace_prefix_order_.front());
+        self_trace_prefix_order_.pop_front();
+      }
+      self_trace_prefix_order_.push_back(prefix);
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -475,10 +582,15 @@ bool AgentMonitor::match_phrases(const std::string & text, const std::string & t
         // 已结束（话术回查慢于终态的乱序，如本地链路 BEGIN 触发的回查落空
         // 重试）则立即触发不等待。15s 为 TtsStatus 丢失的兜底上限（话术
         // ~20 字 ≈ 5s 播完，宽裕；到期由 check_deferred_deadline 强制触发）
+        const bool already_finished = std::any_of(
+          finished_traces_.begin(), finished_traces_.end(),
+          [&trace](const std::string & ft) {
+            return trace_matches_session_or_prefix(ft, trace);
+          });
         if ((rule.action == "navigate" || rule.action == "relocate" ||
             rule.action == "welcome_prep" || rule.action == "send_off") &&
           !trace.empty() &&
-          finished_traces_.count(trace) == 0)
+          !already_finished)
         {
           deferred_ = DeferredPhrase{
             rule.action, rule.point, text, trace,
@@ -532,7 +644,7 @@ void AgentMonitor::on_tts_finished(const std::string & trace_id)
     finished_traces_.clear();
   }
   finished_traces_.insert(trace);
-  if (deferred_ && deferred_->trace_id == trace) {
+  if (deferred_ && trace_matches_session_or_prefix(trace_id, deferred_->trace_id)) {
     fire_deferred("播报结束");
   }
 }
@@ -678,17 +790,66 @@ AgentMonitor::FetchLines AgentMonitor::ssh_fetch_lines(const std::string & cmd)
   return out;
 }
 
-// worker 侧：trace 去重 + 守卫后派发 detached 回查线程（值捕获零 this；
-// alive/槽经 shared_ptr 保活，析构置 alive 在飞线程自行退出无 UAF）。
-// SSH 连接与解压全程不占工作线程——worker 期间照常处理指令/终态/字幕流
+// worker 侧：trace 去重 + 守卫后挂入 3 秒决策窗待决队列（不立刻派发
+// SSH——真机实录 SPEAKING 常比字幕流早到 0.1~3s，立刻派必白跑；到期
+// 由 process_pending_fetches 复查：字幕先到即撤单，仍未覆盖才真派发）
 void AgentMonitor::queue_tts_text_fetch(const std::string & trace_id)
 {
+  if (is_self_tts_trace(trace_id)) {
+    return;  // 本进程自产 PlayTts：跳过回查（零浪费）
+  }
+  if (is_covered_by_show_text(trace_id)) {
+    return;  // 本轮字幕流已直达处理（命中或普通观测已处理）：跳过回查；
+             // 字幕丢包/未走字幕的技能/旧固件不在此列，3s 后自动放行兜底
+  }
+  if (fetched_traces_.size() >= 256U) {
+    fetched_traces_.clear();  // 有界防长跑无限增长
+  }
   if (!fetched_traces_.insert(trace_id).second) {
-    return;  // 该 trace 已查过（SPEAKING 与 TtsStatus 双触发只查一次）
+    return;  // 该 trace 已查过/已待决（SPEAKING 与 TtsStatus 双触发只查一次）
   }
   if (!safe_trace_id(trace_id) || config_.ssh_password.find('\'') != std::string::npos) {
     return;  // trace/密码含非法字符：静默跳过回查（防御，不打印）
   }
+  if (pending_fetches_.size() >= 32U) {
+    pending_fetches_.pop_front();  // 有界防积压，丢最旧
+  }
+  pending_fetches_.push_back(
+    PendingFetch{trace_id,
+      std::chrono::steady_clock::now() +
+      std::chrono::seconds(kShowTextDecisionWindowSeconds)});
+}
+
+// worker 200ms 周期复查 5 秒决策窗：字幕先到即撤单（零 SSH），到期仍未
+// 覆盖（真丢包/本地技能不发字幕/旧固件零发布）才派发 SSH 兜底
+void AgentMonitor::process_pending_fetches()
+{
+  if (pending_fetches_.empty()) {
+    return;
+  }
+  const auto now = std::chrono::steady_clock::now();
+  std::deque<PendingFetch> remaining;
+  for (auto & pending : pending_fetches_) {
+    if (is_self_tts_trace(pending.trace_id) ||
+      is_covered_by_show_text(pending.trace_id))
+    {
+      fetched_traces_.erase(pending.trace_id);  // 字幕已覆盖：撤单（终态不再重查）
+      continue;
+    }
+    if (now < pending.deadline) {
+      remaining.push_back(std::move(pending));
+      continue;
+    }
+    fetched_traces_.erase(pending.trace_id);  // 从去重表摘除：spawn 后的
+    spawn_fetch_thread(pending.trace_id);     // 消费/重查语义与原实现一致
+  }
+  pending_fetches_.swap(remaining);
+}
+
+// 回查线程侧：派发 detached SSH 线程（两次尝试 600ms 间隔；值捕获零
+// this，alive/槽经 shared_ptr 保活，析构置 alive 在飞线程自行退出无 UAF）
+void AgentMonitor::spawn_fetch_thread(const std::string & trace_id)
+{
   std::thread(
     [alive = fetch_alive_, shared = fetch_shared_, target = config_.ssh_target,
       password = config_.ssh_password, newlog = use_new_agent_log_, trace = trace_id]() {
@@ -775,6 +936,11 @@ void AgentMonitor::queue_tts_text_fetch(const std::string & trace_id)
 void AgentMonitor::consume_tts_text_fetch(
   const std::string & trace_id, const FetchLines & out)
 {
+  if (is_covered_by_show_text(trace_id)) {
+    // 竞态消重：若 SPEAKING 略早于 show_text 已发出异步回查，回流时
+    // 字幕流已处理完毕（命中或打印观测行），直接丢弃防重复打印/匹配
+    return;
+  }
   // 各路径解析为候选文本（按优先级顺序收集，任一候选命中语料即消化
   // ——多源统一决策见 consume_fetched_texts。2026-10-27 现场需求：
   // 分波长话术只剩前半句、全量在 NLG 拼接源，旧逻辑逐路径「未命中即

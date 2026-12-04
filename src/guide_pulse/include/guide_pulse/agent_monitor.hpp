@@ -85,6 +85,23 @@ bool phrase_matches(const std::string & asr_text, const std::string & phrase);
 // 挂起，navigate 等延迟语料要等 15s 超时兜底才触发
 std::string strip_item0_prefix(const std::string & trace_id);
 
+// trace 与基准 ID（字幕流 session_id 或自产播报 trace 前缀）归属判定：
+// trace 先经 strip_item0_prefix 归一，命中全等或「base + '_' + 后缀」即
+// 返回 true（base 为空返回 false）。统一覆盖三种真实形态：
+//   1) 云端对话：trace="item_0_event_xxx" vs base="event_xxx"（全等）
+//   2) 本地技能/唤醒：trace="event_xxx_405W5..." vs base="event_xxx"（前缀+_）
+//   3) 自产 PlayTts：trace="navigate_depart_46hF..." vs base="navigate_depart"
+// 要求 '_' 分隔边界，避免短前缀误吞无关 ID（如 event_abc 不匹配 event_abcdef）
+bool trace_matches_session_or_prefix(
+  const std::string & trace_id, const std::string & base);
+
+// 字幕流同 session_id 文本累加合并（纯函数，防流式分片拆包 & 重复包）：
+//   - accumulated 为空：直接写入 chunk，返回 true（有更新）
+//   - chunk 已包含于 accumulated（如 START/CONTENT 重复带全文）：不变，返回 false
+//   - accumulated 已包含于 chunk（上游发累计全文）：替换为更全的 chunk，返回 true
+//   - 增量分片：追加 chunk 到 accumulated，返回 true
+bool merge_show_text_chunk(std::string & accumulated, const std::string & chunk);
+
 // 回查日志布局门控的版本比较（dinner D-033 同款）：从 raw 混杂串提取
 // 首个 v<数字>[.<数字>]{2,3} 版本 token（与前后缀无关，跳过 v2d2 之类
 // 「v 后非数字段」的假前缀——如 qy2501_2_v2d2-soc1-v1.1.10.3-R-... 取
@@ -189,6 +206,14 @@ public:
   //（同在工作线程）天然互斥免锁
   void set_navigate_rules(std::vector<PhraseRule> rules);
 
+  // 登记本进程自产 PlayTts 发出的 trace 前缀（如 "navigate_depart"、
+  // "navigate_chatter"、stop 的 UUID 等）：运控板回流 TtsStatus 时携带
+  // "<prefix>_<随机后缀>" 且 domain 恒为空；在此提前登记后，回查入口直接
+  // 跳过自产播报，省去每趟导航 4~6 次注定丢弃的 SSH 回查。
+  // 线程安全：经 emit 队列投递到 worker 串行记录（在 PlayTts 发出前调用，
+  // FIFO 顺序早于回流的 TtsStatus，零竞态）
+  void register_self_trace_prefix(const std::string & prefix);
+
 private:
   // 回查线程与 worker 的结果交换槽（一次 SSH 的六条提取路径产出）。
   // FetchLines 定义在类内供 consume_tts_text_fetch 签名使用；回查线程
@@ -220,16 +245,29 @@ private:
   void on_tts_msg(const aimdk_msgs::msg::TtsStatus::SharedPtr msg);
   void on_asr_msg(const aimdk_msgs::msg::AsrResult::SharedPtr msg);
   void on_show_text_msg(const aimdk_msgs::msg::AgentShowText::SharedPtr msg);
-  // 字幕流话术直读匹配（工作线程串行）：任一 msg_type 的 text 直接喂
-  // 语料（归一化子串匹配 + 冷却天然幂等，START/CONTENT 重复携带全文
-  // 无害）。命中即把该 session 两种 trace 形态标记进 fetched_traces_，
-  // 抑制 SPEAKING/TtsStatus 触发的日志回查重复跑；未命中不打日志
-  //（观测行由日志回查路径输出，避免双打）
+  // 字幕流话术直读匹配（工作线程串行，按到达态智能兜底）：
+  //   1) 按 session_id 累加合并文本（merge_show_text_chunk，防流式拆包与
+  //      START/CONTENT 重复带全文）；
+  //   2) 未曾命中时尝试 match_phrases：命中即标记 matched=true；未命中且
+  //      文本有更新则直接触发 on_tts_text 观测行；
+  //   3) 无论命中与否，收到非空字幕的 session_id 均登记在 show_text_sessions_，
+  //      使 queue_tts_text_fetch 跳过该轮 SSH 回查（日常 0 SSH）；若发生
+  //      UDP 丢包 / 本地技能不发字幕 / 旧固件零发布，该 session_id 不在表内，
+  //      方案二异步回查自动兜底
   void handle_show_text(const std::string & text, const std::string & session_id);
-  // TTS 话术回查，异步两段式（dinner D-029 同款：SSH 移出 worker——
+  // 判定 trace_id 是否已被字幕流覆盖（已收到对应 session_id 的非空字幕）
+  // 或属于本进程自产 PlayTts（仅工作线程调用，免锁）
+  bool is_covered_by_show_text(const std::string & trace_id) const;
+  bool is_self_tts_trace(const std::string & trace_id) const;
+  // TTS 话术回查，异步三段式（dinner D-029 同款：SSH 移出 worker——
   // 其 2026-11-17 真机实录一次全量扫描阻塞 worker ~3.5s、唤醒即停随之
   // 晚 3.5s；教训为 SSH 阻塞绝不入工作线程）：
-  //   queue_tts_text_fetch（工作线程）：trace 去重 + 白名单守卫 + 派发
+  //   queue_tts_text_fetch（工作线程）：trace 去重 + 白名单守卫 + 挂入
+  //     5 秒决策窗待决队列（不立刻派 SSH——真机实测 SPEAKING 常比字幕
+  //     流早到 0.1~4s，立刻派会白跑；等字幕先到即撤单）；
+  //   process_pending_fetches（worker 200ms 周期）：逐条检查待决——
+  //     字幕流已覆盖该 trace（命中或普通观测已处理）→ 撤单零 SSH；
+  //     到期仍未覆盖（真丢包/本地技能不发字幕/旧固件零发布）→ 派发
   //     detached 回查线程（值捕获零 this，析构置 fetch_alive_ 后线程
   //     自行退出，共享槽经 shared_ptr 保活无 UAF）；
   //   回查线程：两次尝试（600ms 间隔）跑 SSH 命令——按固件门控选窗口
@@ -245,8 +283,11 @@ private:
   //     （consume_fetched_texts：任一候选命中即消化；全未命中打最长
   //     候选观测行并解除去重标记，允许终态重查——候选可能残缺，分波/
   //     折行场景 2026-10-27 现场需求）+ 语料匹配。
-  // worker 每 200ms 周期 drain 结果槽，匹配滞后 ≤200ms 无感
+  // 旧固件机器人的兜底回查因此固定晚 3 秒（后台异步，无体感）；新固件
+  // 常态 0 次 SSH
   void queue_tts_text_fetch(const std::string & trace_id);
+  void process_pending_fetches();
+  void spawn_fetch_thread(const std::string & trace_id);
   void consume_tts_text_fetch(const std::string & trace_id, const FetchLines & lines);
   void drain_fetch_results();
   // 回查线程侧：跑一次 SSH 合并命令（pop 阻塞读），按 =1=..=6= 标记
@@ -281,8 +322,20 @@ private:
   std::atomic<bool> idle_fired_{true};      // 抑制启动时初始 IDLE 状态的误报
   // 动作 -> 冷却截止时刻。仅工作线程（TTS 话术匹配）访问，无需加锁
   std::unordered_map<std::string, std::chrono::steady_clock::time_point> cooldown_until_;
-  // 已回查过话术的 trace_id（去重，每条 TTS 只查一次）。仅工作线程访问
+  // 已回查过话术的 trace_id（去重，每条 TTS 只查一次；超限清理防长跑
+  // 无限增长）。仅工作线程访问
   std::set<std::string> fetched_traces_;
+  // ---- 字幕流按 session_id 累加拼接与到达态登记（仅工作线程访问，免锁）----
+  struct ShowTextSession
+  {
+    std::string text;      // 该 session 已收到的累加话术
+    bool matched{false};   // 是否已命中语料（防后续分片重复打观测行）
+  };
+  std::unordered_map<std::string, ShowTextSession> show_text_sessions_;
+  std::deque<std::string> show_text_order_;  // FIFO 淘汰顺序（上限 64）
+  // ---- 本进程自产 PlayTts trace 前缀（仅工作线程访问，免锁）----
+  std::unordered_set<std::string> self_trace_prefix_set_;
+  std::deque<std::string> self_trace_prefix_order_;  // FIFO 淘汰顺序（上限 64）
   // ---- navigate/relocate 语料延迟触发挂起（2026-10-17 现场需求：等
   // agent 把命中语料的这句话说完——导航动身 / 重定位发定位。仅工作
   // 线程访问，免锁 ----
@@ -320,6 +373,15 @@ private:
   std::shared_ptr<std::atomic<bool>> fetch_alive_;
   bool use_new_agent_log_{false};       // 构造时固件门控判定的布局
   std::string firmware_version_;        // 本机 firmware_version 原文（日志用）
+  // ---- 5 秒决策窗待决回查（仅工作线程访问，免锁）：SPEAKING 常比字幕
+  // 流早到 0.1~4s（2026-12-04 真机实测），立刻派 SSH 会白跑——先挂待决，
+  // 字幕先到即撤单，到期仍未覆盖才真派发 ----
+  struct PendingFetch
+  {
+    std::string trace_id;
+    std::chrono::steady_clock::time_point deadline;  // 5s 决策窗到期时刻
+  };
+  std::deque<PendingFetch> pending_fetches_;  // 上限 32，满丢最旧
 };
 
 }  // namespace guide_pulse
